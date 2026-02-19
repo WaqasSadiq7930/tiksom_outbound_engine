@@ -1,224 +1,166 @@
+# app.py (Full Updated File - auto-retrain added at end)
 import streamlit as st
 import pandas as pd
 from groq import Groq
-import io
-import zipfile
-import os
-import joblib
-import time
-import re
-
-# Import Logic
-from tiksom_industry_engine import classify_dataframe, generate_campaign_text, normalize
-import train_model
+import io, zipfile, os, joblib, re, time
+import plotly.express as px
+from tiksom_industry_engine import classify_dataframe, generate_campaign_text, normalize, get_content_strategy
+from train_model import retrain_model
 
 # ============================================================
-# CONFIG & MEMORY LOADER
+# 1. UI SETUP & ASSET LOADING
 # ============================================================
-
-st.set_page_config(page_title="Tiksom Auto-Learn", layout="wide")
-st.title("🚀 Tiksom: Smart Learning Mode (With Memory 🧠)")
-
-if 'api_status' not in st.session_state: st.session_state['api_status'] = "⚪ Ready"
+st.set_page_config(page_title="Tiksom Engine Ultimate", layout="wide")
+st.title("Tiksom: Outbound Engine")
 
 @st.cache_resource
-def load_models_and_memory():
-    # 1. Load ML Model
-    try:
+def load_assets():
+    clf, tfidf = None, None
+    if os.path.exists("models/industry_ml_model.joblib"):
         clf = joblib.load("models/industry_ml_model.joblib")
         tfidf = joblib.load("models/industry_tfidf.joblib")
-    except:
-        clf, tfidf = None, None
-
-    # 2. Load Memory (Ratta System)
-    memory_dict = {}
-    try:
-        if os.path.exists("data/training_master.xlsx"):
-            master_df = pd.read_excel("data/training_master.xlsx")
-            # Create a dictionary: { "clean_text": "Industry" }
-            master_df['text_clean'] = master_df['text'].apply(normalize)
-            memory_dict = pd.Series(master_df.industry.values, index=master_df.text_clean).to_dict()
-    except Exception as e:
-        print(f"Memory Load Error: {e}")
     
+    memory_dict = {}
+    if os.path.exists("data/training_master.xlsx"):
+        try:
+            m_df = pd.read_excel("data/training_master.xlsx")
+            m_df['text_clean'] = m_df['text'].apply(normalize)
+            memory_dict = dict(zip(m_df['text_clean'], m_df['industry']))
+        except: pass
     return clf, tfidf, memory_dict
 
-clf, tfidf, memory_dict = load_models_and_memory()
+clf, tfidf, memory_dict = load_assets()
+
+def get_source_type(source_text):
+    s = str(source_text)
+    if any(x in s for x in ["Memory", "Priority", "Keyword", "ML_Brain", "Web_Strict"]):
+        return "Local (Free)"
+    if "AI" in s: return "API Call (Paid)"
+    return "General (Failed)"
 
 # ============================================================
-# MAIN APP
+# 2. SETTINGS & INPUTS
 # ============================================================
-
 with st.sidebar:
     st.header("⚙️ Settings")
-    use_ai = st.checkbox("Enable AI (API)", value=True)
-    api_key = st.text_input("Groq API Key", type="password", disabled=not use_ai)
-    uploaded_file = st.file_uploader("Upload CSV/XLSX", type=["csv", "xlsx"])
-    
+    api_key = st.text_input("Groq API Key (Optional)", type="password")
+    uploaded_files = st.file_uploader("Upload Leads (CSV/XLSX)", type=["csv", "xlsx"], accept_multiple_files=True)
     st.divider()
-    
-    # Stats Display
-    mem_size = len(memory_dict) if memory_dict else 0
-    st.info(f"🧠 Memory Bank: {mem_size} Patterns Memorized")
-    
-    if clf: st.success("✅ Neural Brain Active")
-    else: st.warning("⚠️ Brain Empty (Learning...)")
-    
-    st.markdown("---")
-    if st.button("🧠 Force Retrain Brain"):
-        with st.spinner("Training Brain on Master Data..."):
-            success, count = train_model.retrain_model()
-            if success: 
-                st.success(f"Trained on {count} rows!")
-                st.cache_resource.clear()
-            else: 
-                st.error("Training Failed (Check Data).")
+    if clf: st.success("🧠 Local Brain: Active")
+    else: st.warning("⚠️ Local Brain: Missing")
 
-if uploaded_file and st.button("🚀 Start Processing & Learning"):
+# ============================================================
+# 3. MAIN ENGINE LOGIC
+# ============================================================
+if uploaded_files and st.button("🚀 Start Intelligent Analysis"):
+    client = Groq(api_key=api_key) if api_key else None
     
-    # 1. LOAD
-    try:
-        if uploaded_file.name.endswith('.csv'):
-            df = pd.read_csv(uploaded_file, encoding='latin1', on_bad_lines='skip')
-        else:
-            df = pd.read_excel(uploaded_file)
-    except Exception as e:
-        st.error(f"Error: {e}")
-        st.stop()
-        
-    # COLUMNS (Smart Detection)
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    
-    # Priority: Company > Organization > Name (To avoid picking Person Name)
-    col_name = next((c for c in df.columns if 'company' in c), None)
-    if not col_name: col_name = next((c for c in df.columns if 'organization' in c), None)
-    if not col_name: col_name = next((c for c in df.columns if 'account' in c), None)
-    if not col_name: col_name = next((c for c in df.columns if 'name' in c), None) # Last resort
-    
-    if not col_name: 
-        st.error("❌ Could not find 'Company' column. Please rename a column to 'Company'.")
-        st.stop()
-    
-    # Find Description & Industry Input columns
-    col_desc = next((c for c in df.columns if 'desc' in c or 'about' in c or 'title' in c), None)
-    col_ind_src = next((c for c in df.columns if 'industry' in c or 'sector' in c), None)
-    col_head = next((c for c in df.columns if 'headcount' in c or 'employ' in c), 'headcount_def')
-    
-    if col_head == 'headcount_def': df['headcount_def'] = "1-10"
-
-    # --- RICH TEXT CONSTRUCTION (The Fix) ---
-    # Combine Company + Description + Input Industry into one text block
-    df['synthetic_text'] = df[col_name].astype(str)
-    
-    if col_desc:
-        df['synthetic_text'] += " " + df[col_desc].astype(str)
-    
-    if col_ind_src:
-        df['synthetic_text'] += " " + df[col_ind_src].astype(str) # <--- CRITICAL FIX
-        
-    target_text_col = 'synthetic_text'
-
-    # 2. PROCESS
-    client = Groq(api_key=api_key) if (use_ai and api_key) else None
-    
-    st.markdown("### 📊 Live Processing Stats")
-    
-    c1, c2, c3, c4 = st.columns(4)
-    with c1: metric_total = st.empty()
-    with c2: metric_local = st.empty()
-    with c3: metric_ai = st.empty()
-    with c4: metric_general = st.empty()
-    
-    status_placeholder = st.empty()
-    progress_bar = st.progress(0)
-    
-    batch_size = 20
-    all_results = []
-    total_rows = len(df)
-    processed_count = 0
-    
-    count_local = 0
-    count_ai = 0
-    count_general = 0
-    
-    for start_idx in range(0, total_rows, batch_size):
-        end_idx = min(start_idx + batch_size, total_rows)
-        batch_df = df.iloc[start_idx:end_idx]
-        
-        # Pass the RICH text column
-        result_batch = classify_dataframe(batch_df, clf, tfidf, client, target_text_col, col_head, col_name, memory_dict)
-        all_results.append(result_batch)
-        
-        # Update Counters
-        local_in_batch = result_batch['source'].str.contains('ML|Keyword|Strong|Memory|Broad', case=False, na=False).sum()
-        ai_in_batch = result_batch['source'].str.contains('AI', case=False, na=False).sum()
-        general_in_batch = len(result_batch[result_batch['final_industry'] == 'General'])
-        
-        count_local += local_in_batch
-        count_ai += ai_in_batch
-        count_general += general_in_batch
-        processed_count += len(batch_df)
-        
-        # UPDATE UI
-        curr_stat = st.session_state.get('api_status', "⚪")
-        
-        metric_total.metric("Total Rows", f"{processed_count} / {total_rows}")
-        metric_local.metric("⚡ Local (Fast)", int(count_local))
-        metric_ai.metric("🤖 AI (Calls)", int(count_ai))
-        metric_general.metric("⚠️ General", int(count_general))
-        
-        status_placeholder.info(f"API Status: {curr_stat}")
-        progress_bar.progress(int((processed_count / total_rows) * 100))
-
-    final_df = pd.concat(all_results, ignore_index=True)
-    
-    # 3. AUTO-LEARNING (MEMORY UPDATE) 🧠
-    st.markdown("---")
-    st.info("🧠 Memorizing new patterns...")
-    
-    # Only learn from High Confidence sources (AI or Strong Signal)
-    new_knowledge = final_df[
-        (final_df['final_industry'] != 'General') &
-        (final_df['source'].str.contains('AI|Strong', case=False, na=False))
-    ]
-    
-    if len(new_knowledge) > 0:
-        # Save temp data
-        train_ready = pd.DataFrame({
-            'text': final_df.loc[new_knowledge.index, 'synthetic_text'], # Use Rich Text for training too
-            'industry': new_knowledge['final_industry']
-        })
-        
-        if not os.path.exists("data"): os.makedirs("data")
-        train_ready.to_csv("data/temp_new_knowledge.csv", index=False)
-        
-        st.write(f"🤓 Memorized **{len(train_ready)}** new items. Updating Brain...")
-        
-        # Call Trainer
-        success, total_rows_in_brain = train_model.retrain_model()
-        
-        if success:
-            st.success(f"✅ Brain & Memory Updated! Total Knowledge: **{total_rows_in_brain}** rows.")
-            st.cache_resource.clear()
-        else:
-            st.warning("Training skipped.")
-    else:
-        st.write("💤 No new knowledge found.")
-
-    # 4. DOWNLOAD
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w") as zf:
-        zf.writestr("full_report.csv", final_df.to_csv(index=False).encode('utf-8'))
+    dfs = []
+    for f in uploaded_files:
         try:
-            groups = final_df.groupby(['final_industry', 'headcount_bucket'])
-            for (ind, hc), group in groups:
-                folder_name = ind
-                zf.writestr(f"{folder_name}/{hc}_leads.csv", group.to_csv(index=False).encode('utf-8'))
-                camp_txt = generate_campaign_text(ind, hc)
-                zf.writestr(f"{folder_name}/{hc}_campaign.txt", camp_txt.encode('utf-8'))
+            temp_df = pd.read_csv(f, encoding='latin1') if f.name.endswith('.csv') else pd.read_excel(f)
+            dfs.append(temp_df)
         except Exception as e:
-            st.error(f"Download generation error: {e}")
-            zf.writestr("error_log.txt", str(e))
+            st.error(f"Error loading {f.name}: {e}")
 
-    st.success("🚀 Done!")
-    st.download_button("📦 Download Results", zip_buffer.getvalue(), "Tiksom_Results_Fixed.zip", mime="application/zip")
+    df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+    if df.empty:
+        st.error("No data loaded!")
+    else:
+        # Column detection - improved for flexibility
+        col_comp = next((c for c in df.columns if any(k in c.lower() for k in ["company", "business", "name", "firm"])), df.columns[0])
+        col_ind = next((c for c in df.columns if "industry" in c.lower()), None)
+        col_head = next((c for c in df.columns if any(k in c.lower() for k in ["size", "head", "staff", "employee", "count"])), None)
+        col_title = next((c for c in df.columns if "title" in c.lower()), None)
+        
+        df['TK_CONTEXT'] = df[col_comp]
+        if col_ind: df['TK_CONTEXT'] += " " + df[col_ind].fillna("")
+        if col_title: df['TK_CONTEXT'] += " " + df[col_title].fillna("")
+        df['TK_CONTEXT'] = df['TK_CONTEXT'].str.strip()
+        
+        start_time = time.time()
+        prog = st.progress(0)
+        status_msg = st.empty()
+        chart_area = st.empty()
+        
+        # FIXED: Placeholders for metrics to prevent repetition
+        m1, m2, m3, m4 = st.columns(4)
+        p_tot = m1.empty()
+        p_api = m2.empty()
+        p_sav = m3.empty()
+        p_vel = m4.empty()
+        
+        batch_size = 20
+        all_batches = []
+        
+        for i in range(0, len(df), batch_size):
+            batch = df.iloc[i : i + batch_size]
+            status_msg.info(f"Processing Batch {i//batch_size + 1}...")
+            
+            proc = classify_dataframe(batch, clf, tfidf, client, 'TK_CONTEXT', col_head, col_comp, memory_dict)
+            all_batches.append(proc)
+            
+            curr = pd.concat(all_batches, ignore_index=True)
+            total_done = len(curr)
+            
+            elapsed = time.time() - start_time
+            velocity = round((total_done / elapsed) * 60) if elapsed > 0 else 0
+            curr['cost_type'] = curr['source'].apply(get_source_type)
+            cnt = curr['cost_type'].value_counts()
+            
+            # UPDATING FIXED PLACEHOLDERS
+            p_tot.metric("Processed Leads", f"{total_done}/{len(df)}")
+            p_api.metric("🌐 API (Paid)", cnt.get("API Call (Paid)", 0))
+            p_sav.metric("⚡ Local (Free)", cnt.get("Local (Free)", 0))
+            p_vel.metric("🚀 Velocity", f"{velocity} LPM")
+            
+            if total_done % 40 == 0 or total_done == len(df):
+                with chart_area.container():
+                    fig = px.pie(curr, names='final_industry', title='Industry Distribution', hole=0.4)
+                    st.plotly_chart(fig, width='stretch')
+            
+            prog.progress(total_done / len(df))
+
+        final_df = pd.concat(all_batches, ignore_index=True)
+        status_msg.success("✅ Analysis Complete!")
+
+        # --- AUTO-RETRAIN BLOCK (NEW) ---
+        if api_key and 'final_industry' in final_df.columns and 'source' in final_df.columns:
+            ai_labeled = final_df[final_df['source'].str.contains('AI_Forced', case=False, na=False)]
+            
+            if not ai_labeled.empty:
+                new_training_data = ai_labeled[['TK_CONTEXT', 'final_industry']].copy()
+                new_training_data = new_training_data.rename(columns={
+                    'TK_CONTEXT': 'text',
+                    'final_industry': 'industry'
+                }).dropna(subset=['industry', 'text'])
+                
+                if not new_training_data.empty:
+                    with st.spinner("Updating Local Brain with API labels..."):
+                        success, added = retrain_model(new_training_data)
+                        if success:
+                            st.success(f"Local Brain improved! Added {added} rows from Groq.")
+                            # Reload assets
+                            clf, tfidf, memory_dict = load_assets()
+                        else:
+                            st.warning("Model update failed — training data too small?")
+            else:
+                st.info("No AI labels this time — Local Brain unchanged.")
+
+        # --- DOWNLOAD SECTION ---
+        ready = final_df.copy()
+        def add_strat(row):
+            s = get_content_strategy(row['final_industry'], row['headcount_bucket'])
+            return pd.Series([s['pain'], s['sol'], s['val']])
+        ready[['Pain_Point', 'Solution_Suggested', 'Value_Proposed']] = ready.apply(add_strat, axis=1)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("full_report.csv", final_df.to_csv(index=False).encode('utf-8'))
+            zf.writestr("UPLOAD_READY.csv", ready.to_csv(index=False).encode('utf-8'))
+            for (ind, hc), group in final_df.groupby(['final_industry', 'headcount_bucket']):
+                folder = re.sub(r'[^a-zA-Z0-9]', '_', ind)
+                zf.writestr(f"{folder}/{hc}_leads.csv", group.to_csv(index=False).encode('utf-8'))
+                zf.writestr(f"{folder}/{hc}_campaign.txt", generate_campaign_text(ind, hc).encode('utf-8'))
+                
+        st.download_button("📦 Download Results ZIP", buf.getvalue(), "Tiksom_Final_Pack.zip", "primary")

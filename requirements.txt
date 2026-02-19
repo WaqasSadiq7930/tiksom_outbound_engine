@@ -4,3 +4,8 @@ scikit-learn
 joblib
 groq
 openpyxl
+plotly
+requests
+beautifulsoup4
+fuzzywuzzy
+python-Levenshtein
